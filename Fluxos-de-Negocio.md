@@ -69,6 +69,39 @@ sequenceDiagram
 
 > **Segurança:** a senha nunca é guardada, só o hash BCrypt. A mensagem de erro do login é a mesma para e-mail e senha errados, para não revelar quais e-mails existem.
 
+### Recuperar a senha (RF03)
+
+```mermaid
+sequenceDiagram
+    actor U as Usuário
+    participant F as Front
+    participant A as AuthController
+    participant E as SmtpEmailSender (Gmail)
+    participant DB as PostgreSQL
+
+    U->>F: "Esqueci minha senha" + e-mail (ForgotPasswordPage)
+    F->>A: POST /api/auth/forgot-password
+    A->>DB: busca o usuário pelo e-mail
+    opt a conta existe
+        A->>A: gera um código aleatório (RandomNumberGenerator)
+        A->>DB: User.StartPasswordReset(hash BCrypt do código) — vale 30 min
+        A->>E: e-mail com o link /reset-password?email=...&token=código
+    end
+    A-->>F: 200 "Se esse e-mail estiver cadastrado, enviamos um link..."
+    U->>F: abre o link e digita a nova senha (ResetPasswordPage)
+    F->>A: POST /api/auth/reset-password { email, token, newPassword }
+    A->>A: link ainda vale? código confere com o hash? (senão 400)
+    A->>DB: User.ResetPassword(hash da nova senha) — apaga o código
+    A-->>F: 200 → "Entre com a nova senha"
+```
+
+- **Mesma resposta exista ou não a conta:** o `forgot-password` responde sempre a mesma mensagem, para ninguém descobrir quais e-mails estão cadastrados.
+- **No banco vai só o hash do código**, com o mesmo `IPasswordHasher` (BCrypt) das senhas: quem tiver acesso ao banco não consegue montar um link válido.
+- **Vale 30 minutos e uma vez só:** `User.HasValidPasswordReset` confere o prazo; `ResetPassword` troca a senha e apaga o código. Pedir de novo substitui o código anterior.
+- **E-mail:** [`SmtpEmailSender.cs`](../blob/main/api/Donatin.Infrastructure/Services/SmtpEmailSender.cs) usa o SMTP do Gmail (`System.Net.Mail`, sem pacote extra), atrás da interface `IEmailSender` (nos testes, o Moq faz o papel do Gmail). Sem `Email__User`/`Email__Password` a API sobe normalmente: só o envio falha (503).
+- **Endereço do link:** é a URL do front já configurada no CORS (`Cors__AllowedOrigins__0`).
+- **No front:** a nova senha usa as mesmas regras do cadastro (`lib/passwordRules.ts`), e as telas reaproveitam o painel do login (`AuthPanel`).
+
 ---
 
 ## Fluxo 2 — Criar e encontrar uma campanha
@@ -152,6 +185,7 @@ sequenceDiagram
    - só quem fez a doação (403);
    - como já existe um agendamento, chama `existing.Reschedule(novaData)`: volta para Confirmado e limpa o motivo. **Não** cria um segundo registro (RN05, garantido também pelo índice único no banco);
    - notifica o receptor (`Reagendado`).
+3. **Pedido de item anunciado** — os mesmos dois endpoints servem para os pedidos (Fluxo 7): o `POST /schedules` recebe `itemRequestId` no lugar de `donationId` e só quem pediu pode propor a data; no `POST /schedules/{id}/refuse`, se o agendamento é de um pedido, só o dono do anúncio pode recusar. As regras são as mesmas, porque ficam em `Schedule`.
 
 ---
 
@@ -187,7 +221,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     actor R as Receptor
-    participant F as CreateCampaignPage
+    participant F as ImagePicker (campanha ou anúncio)
     participant C as UploadsController
     participant S as BlobImageStorage
     participant B as Azure Blob Storage
@@ -208,10 +242,49 @@ sequenceDiagram
     F->>F: POST /api/campaigns com imageUrl = URL
 ```
 
-- **Onde fica cada coisa:** a validação em [`UploadsController.cs`](../blob/main/api/Donatin.Api/Controllers/UploadsController.cs); a conversa com a Azure em [`BlobImageStorage.cs`](../blob/main/api/Donatin.Infrastructure/Services/BlobImageStorage.cs), atrás da interface `IImageStorage` (nos testes, o Moq faz o papel do Storage); no front, `onImageChange` em [`CreateCampaignPage.tsx`](../blob/main/web/src/pages/CreateCampaignPage.tsx).
+- **Onde fica cada coisa:** a validação em [`UploadsController.cs`](../blob/main/api/Donatin.Api/Controllers/UploadsController.cs); a conversa com a Azure em [`BlobImageStorage.cs`](../blob/main/api/Donatin.Infrastructure/Services/BlobImageStorage.cs), atrás da interface `IImageStorage` (nos testes, o Moq faz o papel do Storage); no front, o componente [`ImagePicker.tsx`](../blob/main/web/src/components/ImagePicker.tsx) (usado na criação de campanha e de anúncio).
 - **Segurança:** só usuário logado envia; **SVG e HTML são recusados** (podem conter script); o arquivo nunca usa o nome enviado pelo usuário; o tipo gravado no Blob é definido pela API; `RequestSizeLimit` corta requisições gigantes antes de ler tudo.
 - **No front:** a moldura é um `<label htmlFor="image">` — clicar nela abre o `<input type="file">`, que fica escondido visualmente (`sr-only`) mas acessível por teclado. A imagem fica numa moldura de tamanho fixo (`absolute` + `object-cover`), então nunca estica a tela.
 - **A função `api()`** manda `FormData` como está (sem `JSON.stringify` nem `Content-Type`), porque o navegador monta o envio do arquivo.
+
+---
+
+## Fluxo 7 — Anunciar um item e pedir (anúncios)
+
+Caminho inverso da campanha: quem **tem** o item publica o anúncio e quem **precisa** pede. Entidades [`Advertisement.cs`](../blob/main/api/Donatin.Domain/Entities/Advertisement.cs) e [`ItemRequest.cs`](../blob/main/api/Donatin.Domain/Entities/ItemRequest.cs).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pendente: alguém pede o item (POST /item-requests)
+    Pendente --> Pendente: o dono marca como entregue (POST /item-requests/{id}/deliver)
+    Pendente --> Concluida: quem pediu confirma o recebimento, só depois da entrega marcada (POST /item-requests/{id}/confirm)
+    Pendente --> Cancelada: quem pediu ou o dono cancela (POST /item-requests/{id}/cancel)
+    Concluida --> [*]
+    Cancelada --> [*]
+```
+
+1. **Anunciar** — `CreateAdvertisementPage` → `POST /advertisements` ([`AdvertisementsController.cs`](../blob/main/api/Donatin.Api/Controllers/AdvertisementsController.cs)). O `ReceiveOption` tem o mesmo sentido da campanha, do ponto de vista de quem doa: **Entrega** = o dono leva o item; **Coleta** = quem pediu busca. Por isso o endereço de retirada só é exigido (e guardado, LGPD) quando há coleta.
+2. **Buscar** — `AdvertisementsPage` → `GET /advertisements?category=&keyword=`: `SearchAvailableAsync` só traz anúncios **ativos** e com **item disponível** (RN14). A busca e os filtros são o mesmo componente da lista de campanhas (`SearchFilters`).
+3. **Pedir** — `RequestItemPage` → `POST /item-requests` ([`ItemRequestsController.cs`](../blob/main/api/Donatin.Api/Controllers/ItemRequestsController.cs)): cria o pedido e o agendamento juntos (`AddWithScheduleAsync`, como na doação) e notifica o dono (`DoacaoRecebida`).
+4. **Combinar a data** — igual às doações (Fluxo 4): o dono pode pedir outra data e quem pediu reagenda.
+5. **Confirmar (duas etapas)** — assim ninguém conclui sozinho um pedido que não recebeu:
+   - **o dono marca como entregue** — `POST /item-requests/{id}/deliver` → `MarkAsDelivered()` guarda o `DeliveredAt` e avisa quem pediu (`Lembrete`). Só o dono pode, e só no pedido de quem realmente recebeu;
+   - **quem pediu confirma o recebimento** — `POST /item-requests/{id}/confirm`: quem pediu é o **receptor**, então a confirmação final é dele (RF20/RN06). `ConfirmRequest()` só passa se a entrega já foi marcada; aí `advertisement.AddDelivered(quantidade)` diminui o disponível. Quando tudo é entregue, `IsSoldOut` fica verdadeiro e o anúncio sai da busca.
+   - **Duas confirmações ao mesmo tempo:** `DeliveredAmount` é um *concurrency token* no `AppDbContext`. O `UPDATE` só acontece se o valor no banco ainda for o que foi lido; senão o EF lança `DbUpdateConcurrencyException` e a API responde **409** ("Tente de novo"), em vez de passar do estoque. O pedido, o anúncio e a notificação são salvos num único `SaveChangesAsync` (uma transação).
+
+| Regra | Onde |
+|---|---|
+| Não pode pedir o próprio item, nem de anúncio encerrado ou esgotado | `ItemRequestsController.Create` (o front também bloqueia, em [`advertisementsEnums.ts`](../blob/main/web/src/lib/advertisementsEnums.ts)) |
+| Quantidade pedida até o disponível | `ItemRequestsController.Create` e o schema do `RequestItemPage` |
+| Pedido nunca é anônimo | `ItemRequest` não tem esse campo |
+| Endereço de quem pediu só na Entrega | construtor de `ItemRequest` |
+| Só o dono marca como entregue | `ItemRequestsController.MarkAsDelivered` |
+| Só quem pediu confirma, e só depois da entrega marcada; ao confirmar, ainda precisa haver itens | `ItemRequest.ConfirmRequest` e `ItemRequestsController.ConfirmReceipt` |
+| Duas confirmações simultâneas não passam do estoque (409) | `DeliveredAmount` com `IsConcurrencyToken()` no `AppDbContext` |
+| A quantidade do anúncio não fica menor que o já entregue | `Advertisement.UpdateAdvertisement` |
+| Método escolhido conforme o anúncio | `ReceiveOption.ResolveMethod` (o mesmo das doações) |
+
+No front, `MyAdvertisementsPage` ("Anúncios e pedidos") tem as abas **Meus pedidos** e **Pedidos recebidos**; o `ItemRequestCard` mostra o endereço e o telefone do outro lado e reaproveita o `ScheduleCard` das doações.
 
 ---
 
@@ -238,6 +311,8 @@ Todo controller que muda o estado de uma doação chama um `Notify(destinatário
 | Doação cancelada | A outra parte | `DoacaoCancelada` |
 | Doador editou a doação | Receptor | `DoacaoEditada` |
 
+Os pedidos de itens anunciados usam os mesmos tipos (`DoacaoRecebida` para um novo pedido, `Lembrete` quando o dono marca como entregue, `DoacaoConcluida`, `DoacaoCancelada`, `Reagendado` e `ReagendamentoSolicitado`), com o texto falando do anúncio. A notificação aponta para o pedido (`ItemRequestId`) em vez da doação.
+
 ---
 
 ## Tabela de endpoints
@@ -246,6 +321,8 @@ Todo controller que muda o estado de uma doação chama um `Notify(destinatário
 |---|---|---|---|
 | POST | `/api/auth/register` | — | Cria conta e devolve o JWT |
 | POST | `/api/auth/login` | — | Autentica e devolve o JWT |
+| POST | `/api/auth/forgot-password` | — | Envia o link de redefinição de senha por e-mail (RF03) |
+| POST | `/api/auth/reset-password` | — | Troca a senha com o código do link (RF03) |
 | GET | `/api/users/me` | ✔ | Meu perfil |
 | PUT | `/api/users/me` | ✔ | Edita meu perfil |
 | GET | `/api/users/{id}/public` | — | Perfil público |
@@ -266,8 +343,21 @@ Todo controller que muda o estado de uma doação chama um `Notify(destinatário
 | POST | `/api/donations/{id}/cancel` | ✔ doador ou dono | Cancela |
 | GET | `/api/schedules/mine` | ✔ | Meus agendamentos (como doador ou dono) |
 | GET | `/api/schedules/donation/{id}` | ✔ | Agendamento de uma doação |
-| POST | `/api/schedules` | ✔ doador | Propõe (nova) data |
-| POST | `/api/schedules/{id}/refuse` | ✔ dono | Recusa a data |
+| POST | `/api/schedules` | ✔ doador ou quem pediu | Propõe (nova) data (`donationId` ou `itemRequestId`) |
+| POST | `/api/schedules/{id}/refuse` | ✔ dono | Recusa a data (da doação ou do pedido) |
+| GET | `/api/advertisements` | — | Anúncios ativos e com item disponível (`?category=&keyword=`) |
+| GET | `/api/advertisements/{id}` | — | Detalhe do anúncio |
+| GET | `/api/advertisements/user/{userId}` | — | Anúncios de um usuário |
+| POST | `/api/advertisements` | ✔ | Cria anúncio |
+| PUT | `/api/advertisements/{id}` | ✔ dono | Atualiza anúncio |
+| DELETE | `/api/advertisements/{id}` | ✔ dono | Encerra (soft delete) |
+| POST | `/api/item-requests` | ✔ | Pede um item + agenda |
+| GET | `/api/item-requests/mine` | ✔ | Meus pedidos |
+| GET | `/api/item-requests/advertisement/{id}` | ✔ dono | Pedidos recebidos por um anúncio |
+| GET | `/api/item-requests/{id}` | ✔ quem pediu ou dono | Detalhe do pedido |
+| POST | `/api/item-requests/{id}/deliver` | ✔ dono | Marca o item como entregue (1ª confirmação) |
+| POST | `/api/item-requests/{id}/confirm` | ✔ quem pediu | Confirma o recebimento (2ª confirmação) |
+| POST | `/api/item-requests/{id}/cancel` | ✔ quem pediu ou dono | Cancela |
 | POST | `/api/uploads/image` | ✔ | Envia uma imagem (JPG/PNG/WEBP, até 5 MB) e devolve a URL |
 | GET | `/api/impact/mine` | ✔ | Meu impacto: o que doei e o que minhas campanhas receberam |
 | GET | `/api/impact` | — | Impacto da plataforma (Home) |
